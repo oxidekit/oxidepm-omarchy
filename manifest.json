@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.oxidekit.oxidepm",
+  "name": "OxidePM",
+  "version": "0.1.0",
+  "author": "NayiemW",
+  "license": "MIT",
+  "description": "OxidePM process status in the bar: how many apps are up, red when one crashes. Read-only.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "OxidePM",
+    "description": "Shows OxidePM app counts from `oxidepm status --json`; click for per-app state, restarts, memory, hold or wait reason and last exit.",
+    "category": "Developer Tools",
+    "aliases": [
+      "oxidepm",
+      "processes",
+      "procfile"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 5
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 2,
+        "max": 600,
+        "step": 1,
+        "defaultValue": 5
+      }
+    ]
+  }
+}

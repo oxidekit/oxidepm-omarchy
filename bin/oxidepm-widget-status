@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Read-only status helper for the OxidePM Omarchy bar widget.
+
+Runs `oxidepm --version` and `oxidepm status --json` (nothing else) and prints one
+normalized JSON line on stdout. It never starts the daemon and never changes anything:
+`status --json` is answered by a running daemon only and reports "not running" otherwise.
+
+Output:
+  {"state": "missing|old|daemon_down|ok|error", "version": str|null,
+   "counts": {online, starting, backoff, errored, stopped, held},
+   "apps": [{name, state, restarts, cpu, memory_bytes, last_exit, hold_reason, waiting_reason}],
+   "message": str}
+
+Counts: online = running; starting = starting, building, waiting; backoff = backoff;
+errored = errored, unhealthy; stopped = stopped, stopping; held = apps with an active hold
+(also counted in their state bucket).
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+
+MIN_VERSION = (0, 5, 0)
+VERSION_TIMEOUT = 3
+STATUS_TIMEOUT = 5
+MAX_OUTPUT = 4 * 1024 * 1024
+MAX_APPS = 200
+NAME_CAP = 64
+REASON_CAP = 160
+SEARCH_DIRS = ("~/.local/bin", "~/.cargo/bin", "/usr/local/bin", "/usr/bin")
+BUCKETS = {
+    "running": "online",
+    "starting": "starting", "building": "starting", "waiting": "starting",
+    "backoff": "backoff",
+    "errored": "errored", "unhealthy": "errored",
+    "stopped": "stopped", "stopping": "stopped",
+}
+KNOWN_STATES = set(BUCKETS)
+
+
+def clean(value, cap):
+    """Untrusted text: drop control and format characters (incl. bidi), collapse space, cap length."""
+    if value is None:
+        return None
+    text = str(value)
+    text = "".join(
+        " " if unicodedata.category(c) in ("Zl", "Zp") or c in "\t\r\n" else c
+        for c in text
+        if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Cn") or c in "\t\r\n"
+    )
+    text = " ".join(text.split())
+    if len(text) > cap:
+        text = text[: cap - 1] + "…"
+    return text
+
+
+def empty_counts():
+    return {"online": 0, "starting": 0, "backoff": 0, "errored": 0, "stopped": 0, "held": 0}
+
+
+def result(state, message="", version=None, counts=None, apps=None):
+    return {
+        "state": state,
+        "version": version,
+        "counts": counts if counts is not None else empty_counts(),
+        "apps": apps if apps is not None else [],
+        "message": message,
+    }
+
+
+def find_binary():
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if d:
+            p = os.path.join(d, "oxidepm")
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
+    for d in SEARCH_DIRS:
+        p = os.path.join(os.path.expanduser(d), "oxidepm")
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def run(cmd, timeout):
+    proc = subprocess.run(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=timeout, check=False,
+    )
+    return (
+        proc.returncode,
+        proc.stdout[:MAX_OUTPUT].decode("utf-8", "replace"),
+        proc.stderr[:65536].decode("utf-8", "replace"),
+    )
+
+
+def parse_version(text):
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.\-]+))?", text)
+    if not m:
+        return None, None
+    return tuple(int(x) for x in m.groups()[:3]), m.group(0)
+
+
+def to_int(value, default=0):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return max(0, int(value))
+
+
+def to_float(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    return round(float(value), 1)
+
+
+def exit_text(last_exit):
+    if not isinstance(last_exit, dict):
+        return None
+    if last_exit.get("code") is not None:
+        return "code " + clean(last_exit["code"], 12)
+    if last_exit.get("signal") is not None:
+        return "signal " + clean(last_exit["signal"], 12)
+    return None
+
+
+def normalize(doc, version):
+    if not isinstance(doc, dict) or doc.get("schema") != 1 or not isinstance(doc.get("apps"), list):
+        return result("error", "Unsupported status output. Update the OxidePM widget.", version)
+    counts = empty_counts()
+    apps = []
+    for row in doc["apps"][:MAX_APPS]:
+        if not isinstance(row, dict):
+            continue
+        state = row.get("state")
+        state = state if state in KNOWN_STATES else "unknown"
+        if state in BUCKETS:
+            counts[BUCKETS[state]] += 1
+        hold = clean(row.get("hold_reason"), REASON_CAP)
+        held = row.get("hold_reason") is not None
+        if held:
+            counts["held"] += 1
+        tree = row.get("tree") if isinstance(row.get("tree"), dict) else {}
+        apps.append({
+            "name": clean(row.get("name"), NAME_CAP) or "(unnamed)",
+            "state": state,
+            "restarts": to_int(row.get("restarts")),
+            "cpu": to_float(tree.get("cpu_percent")),
+            "memory_bytes": to_int(tree.get("memory_bytes")),
+            "last_exit": exit_text(row.get("last_exit")),
+            "hold_reason": (hold or "held") if held else None,
+            "waiting_reason": clean(row.get("wait_reason"), REASON_CAP) or None,
+        })
+    return result("ok", "", version, counts, apps)
+
+
+def collect():
+    binary = find_binary()
+    if binary is None:
+        return result("missing", "oxidepm was not found")
+    try:
+        code, out, err = run([binary, "--version"], VERSION_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return result("error", "oxidepm --version failed")
+    parsed, version = parse_version(out)
+    if parsed is None:
+        return result("error", "Could not read the oxidepm version")
+    if parsed < MIN_VERSION:
+        return result("old", "Needs OxidePM 0.5 or newer", version)
+    try:
+        code, out, err = run([binary, "status", "--json"], STATUS_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return result("error", "oxidepm status timed out", version)
+    except OSError:
+        return result("error", "oxidepm status could not run", version)
+    if code != 0:
+        if "daemon is not running" in (out + err).lower():
+            return result("daemon_down", "OxidePM daemon is not running", version)
+        return result("error", clean(err.strip().splitlines()[-1] if err.strip() else "oxidepm status failed", REASON_CAP), version)
+    try:
+        doc = json.loads(out)
+    except ValueError:
+        return result("error", "oxidepm status returned invalid JSON", version)
+    return normalize(doc, version)
+
+
+def main():
+    try:
+        out = collect()
+    except Exception as exc:  # last resort: the widget must always get one valid line
+        out = result("error", clean("helper failed: " + type(exc).__name__, REASON_CAP))
+    sys.stdout.write(json.dumps(out, separators=(",", ":"), ensure_ascii=True) + "\n")
+
+
+if __name__ == "__main__":
+    main()

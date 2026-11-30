@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "apps": [
+    {
+      "id": 1,
+      "name": "web",
+      "state": "running",
+      "desired": "running",
+      "pid": 1001,
+      "tree": {
+        "process_count": 1,
+        "cpu_percent": 1.5,
+        "memory_bytes": 52428800
+      },
+      "seconds_since_output": 3,
+      "restarts": 0,
+      "hold_reason": null,
+      "hold_until": null,
+      "wait_reason": null,
+      "health": {
+        "healthy": true,
+        "last_check_at": null,
+        "failures": 0
+      },
+      "last_exit": null
+    },
+    {
+      "id": 2,
+      "name": "db-migrate",
+      "state": "stopped",
+      "desired": "stopped",
+      "pid": null,
+      "tree": {
+        "process_count": 1,
+        "cpu_percent": 1.5,
+        "memory_bytes": 52428800
+      },
+      "seconds_since_output": 3,
+      "restarts": 0,
+      "hold_reason": "waiting for approval",
+      "hold_until": "2026-12-01T10:00:00Z",
+      "wait_reason": null,
+      "health": {
+        "healthy": true,
+        "last_check_at": null,
+        "failures": 0
+      },
+      "last_exit": null
+    },
+    {
+      "id": 3,
+      "name": "jobs",
+      "state": "waiting",
+      "desired": "running",
+      "pid": 1003,
+      "tree": {
+        "process_count": 1,
+        "cpu_percent": 1.5,
+        "memory_bytes": 52428800
+      },
+      "seconds_since_output": 3,
+      "restarts": 0,
+      "hold_reason": null,
+      "hold_until": null,
+      "wait_reason": "depends on web",
+      "health": {
+        "healthy": true,
+        "last_check_at": null,
+        "failures": 0
+      },
+      "last_exit": null
+    }
+  ]
+}

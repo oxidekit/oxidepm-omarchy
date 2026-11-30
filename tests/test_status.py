@@ -1,0 +1,226 @@
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HELPER = os.path.join(ROOT, "bin", "oxidepm-widget-status")
+FIX = os.path.join(ROOT, "tests", "fixtures")
+TMP_BASE = os.environ.get("TMPDIR") or tempfile.gettempdir()
+
+
+def fake_binary(bindir, version="oxidepm 0.5.0-rc.4", status_out=None, status_err="", status_code=0, sleep=0):
+    """A stand-in `oxidepm`: prints a version and a canned `status --json` result. Uses only builtins and cat."""
+    path = os.path.join(bindir, "oxidepm")
+    lines = ["#!/bin/sh"]
+    lines.append('if [ "$1" = "--version" ]; then echo "%s"; exit 0; fi' % version)
+    lines.append('if [ "$1" = "status" ] && [ "$2" = "--json" ]; then')
+    if sleep:
+        lines.append("  /usr/bin/sleep %d" % sleep)
+    if status_out:
+        lines.append('  /usr/bin/cat "%s"' % status_out)
+    if status_err:
+        lines.append("  echo '%s' >&2" % status_err)
+    lines.append("  exit %d" % status_code)
+    lines.append("fi")
+    lines.append("echo unexpected call >&2; exit 64")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o755)
+    return path
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="widget-test-", dir=TMP_BASE)
+        self.bindir = os.path.join(self.dir, "bin")
+        self.home = os.path.join(self.dir, "home")
+        os.makedirs(self.bindir)
+        os.makedirs(self.home)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def run_helper(self, path=None):
+        env = {"PATH": self.bindir if path is None else path, "HOME": self.home}
+        proc = subprocess.run([sys.executable, HELPER], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.endswith("\n"))
+        self.assertEqual(proc.stdout.count("\n"), 1, "exactly one output line")
+        return json.loads(proc.stdout)
+
+    def fixture(self, name):
+        return os.path.join(FIX, name)
+
+
+class StatusTests(Base):
+    def assert_shape(self, out):
+        self.assertEqual(set(out), {"state", "version", "counts", "apps", "message"})
+        self.assertEqual(set(out["counts"]), {"online", "starting", "backoff", "errored", "stopped", "held"})
+
+    def test_ok_mixed(self):
+        fake_binary(self.bindir, status_out=self.fixture("ok_mixed.json"))
+        out = self.run_helper()
+        self.assert_shape(out)
+        self.assertEqual(out["state"], "ok")
+        self.assertEqual(out["version"], "0.5.0-rc.4")
+        self.assertEqual(out["counts"], {"online": 2, "starting": 1, "backoff": 0, "errored": 1, "stopped": 1, "held": 0})
+        api = [a for a in out["apps"] if a["name"] == "api"][0]
+        self.assertEqual(api["state"], "errored")
+        self.assertEqual(api["restarts"], 5)
+        self.assertEqual(api["last_exit"], "code 1")
+        self.assertEqual(api["memory_bytes"], 52428800)
+        self.assertEqual(set(api), {"name", "state", "restarts", "cpu", "memory_bytes", "last_exit", "hold_reason", "waiting_reason"})
+
+    def test_backoff(self):
+        fake_binary(self.bindir, status_out=self.fixture("backoff.json"))
+        out = self.run_helper()
+        self.assertEqual(out["counts"]["backoff"], 1)
+        self.assertEqual(out["counts"]["online"], 1)
+        self.assertEqual(out["apps"][1]["last_exit"], "signal SIGSEGV")
+
+    def test_held_and_waiting(self):
+        fake_binary(self.bindir, status_out=self.fixture("held.json"))
+        out = self.run_helper()
+        self.assertEqual(out["counts"]["held"], 1)
+        self.assertEqual(out["counts"]["stopped"], 1)
+        self.assertEqual(out["counts"]["starting"], 1)
+        held = out["apps"][1]
+        self.assertEqual(held["hold_reason"], "waiting for approval")
+        self.assertEqual(out["apps"][2]["waiting_reason"], "depends on web")
+
+    def test_empty_registry(self):
+        fake_binary(self.bindir, status_out=self.fixture("empty.json"))
+        out = self.run_helper()
+        self.assertEqual(out["state"], "ok")
+        self.assertEqual(out["apps"], [])
+
+    def test_missing_binary(self):
+        if os.path.exists("/usr/bin/oxidepm") or os.path.exists("/usr/local/bin/oxidepm"):
+            self.skipTest("a system oxidepm is installed")
+        out = self.run_helper()
+        self.assert_shape(out)
+        self.assertEqual(out["state"], "missing")
+
+    def test_fallback_dir_is_searched(self):
+        local = os.path.join(self.home, ".cargo", "bin")
+        os.makedirs(local)
+        fake_binary(local, status_out=self.fixture("empty.json"))
+        out = self.run_helper(path="/nonexistent")
+        self.assertEqual(out["state"], "ok")
+
+    def test_old_version(self):
+        fake_binary(self.bindir, version="oxidepm 0.4.0", status_out=self.fixture("ok_mixed.json"))
+        out = self.run_helper()
+        self.assertEqual(out["state"], "old")
+        self.assertEqual(out["version"], "0.4.0")
+        self.assertEqual(out["apps"], [])
+        self.assertIn("0.5", out["message"])
+
+    def test_prerelease_of_minimum_counts(self):
+        fake_binary(self.bindir, version="oxidepm 0.5.0-rc.1", status_out=self.fixture("empty.json"))
+        self.assertEqual(self.run_helper()["state"], "ok")
+
+    def test_old_prerelease_line(self):
+        fake_binary(self.bindir, version="oxidepm 0.4.1-rc.2", status_out=self.fixture("empty.json"))
+        self.assertEqual(self.run_helper()["state"], "old")
+
+    def test_daemon_down(self):
+        fake_binary(self.bindir, status_err="Error: Daemon is not running (start a process with `oxidepm start`)", status_code=1)
+        out = self.run_helper()
+        self.assertEqual(out["state"], "daemon_down")
+        self.assertEqual(out["version"], "0.5.0-rc.4")
+
+    def test_other_failure_is_error(self):
+        fake_binary(self.bindir, status_err="Error: permission denied", status_code=1)
+        out = self.run_helper()
+        self.assertEqual(out["state"], "error")
+        self.assertIn("permission denied", out["message"])
+
+    def test_malformed_json(self):
+        fake_binary(self.bindir, status_out=self.fixture("malformed.json"))
+        out = self.run_helper()
+        self.assertEqual(out["state"], "error")
+        self.assertEqual(out["apps"], [])
+
+    def test_unsupported_schema(self):
+        fake_binary(self.bindir, status_out=self.fixture("schema2.json"))
+        self.assertEqual(self.run_helper()["state"], "error")
+
+    def test_unreadable_version(self):
+        fake_binary(self.bindir, version="banana", status_out=self.fixture("empty.json"))
+        self.assertEqual(self.run_helper()["state"], "error")
+
+    def test_hostile_names(self):
+        fake_binary(self.bindir, status_out=self.fixture("hostile.json"))
+        out = self.run_helper()
+        self.assertEqual(out["state"], "ok")
+        raw = json.dumps(out, ensure_ascii=False)
+        for c in raw:
+            self.assertFalse(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F, "control character leaked: %r" % c)
+        self.assertNotIn("‮", raw)
+        first, second = out["apps"]
+        self.assertEqual(first["name"], "evil[31mred]0;titlenameevil")
+        self.assertLessEqual(len(second["name"]), 64)
+        self.assertLessEqual(len(second["hold_reason"]), 160)
+        self.assertNotIn("\n", second["hold_reason"])
+
+    def test_hold_with_empty_reason_still_counts(self):
+        doc = {"schema": 1, "apps": [{"name": "a", "state": "stopped", "hold_reason": "\x1b\x07"}]}
+        path = os.path.join(self.dir, "h.json")
+        with open(path, "w") as f:
+            json.dump(doc, f)
+        fake_binary(self.bindir, status_out=path)
+        out = self.run_helper()
+        self.assertEqual(out["counts"]["held"], 1)
+        self.assertEqual(out["apps"][0]["hold_reason"], "held")
+
+    def test_unknown_state_is_kept_but_not_counted(self):
+        doc = {"schema": 1, "apps": [{"name": "a", "state": "levitating"}]}
+        path = os.path.join(self.dir, "u.json")
+        with open(path, "w") as f:
+            json.dump(doc, f)
+        fake_binary(self.bindir, status_out=path)
+        out = self.run_helper()
+        self.assertEqual(out["apps"][0]["state"], "unknown")
+        self.assertEqual(sum(out["counts"].values()), 0)
+
+    def test_only_read_commands_run(self):
+        log = os.path.join(self.dir, "calls.log")
+        path = os.path.join(self.bindir, "oxidepm")
+        with open(path, "w") as f:
+            f.write('#!/bin/sh\necho "$@" >> "%s"\n'
+                    'if [ "$1" = "--version" ]; then echo "oxidepm 0.5.0"; exit 0; fi\n'
+                    'echo \'{"schema":1,"apps":[]}\'\n' % log)
+        os.chmod(path, 0o755)
+        self.assertEqual(self.run_helper()["state"], "ok")
+        with open(log) as f:
+            calls = f.read().split("\n")
+        self.assertEqual([c for c in calls if c], ["--version", "status --json"])
+
+
+class TimeoutTest(Base):
+    def test_slow_status_times_out(self):
+        fake_binary(self.bindir, status_out=self.fixture("empty.json"), sleep=30)
+        out = self.run_helper()
+        self.assertEqual(out["state"], "error")
+        self.assertIn("timed out", out["message"])
+
+
+class RealOutputTest(Base):
+    def test_captured_real_output(self):
+        real = os.path.join(FIX, "real_status.json")
+        if not os.path.exists(real):
+            self.skipTest("no captured real output")
+        fake_binary(self.bindir, status_out=real)
+        out = self.run_helper()
+        self.assertEqual(out["state"], "ok")
+        self.assertGreaterEqual(len(out["apps"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
