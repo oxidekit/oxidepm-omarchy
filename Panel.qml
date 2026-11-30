@@ -21,10 +21,10 @@ Panel {
   readonly property string startLine: "oxidepm resurrect"
   readonly property string helper: decodeURIComponent(Qt.resolvedUrl("bin/oxidepm-widget-status").toString().replace(/^file:\/\//, ""))
 
-  property var data: ({ state: "pending", version: null, counts: ({}), apps: [], message: "" })
-  readonly property string st: data && data.state ? data.state : "error"
-  readonly property var counts: data && data.counts ? data.counts : ({})
-  readonly property var apps: data && data.apps ? data.apps : []
+  property var status: ({ state: "pending", version: null, counts: ({}), apps: [], message: "" })
+  readonly property string st: status && status.state ? status.state : "error"
+  readonly property var counts: status && status.counts ? status.counts : ({})
+  readonly property var apps: status && status.apps ? status.apps : []
 
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.rgba(fg.r, fg.g, fg.b, 0.6)
@@ -33,11 +33,12 @@ Panel {
   readonly property int valueSize: Math.max(9, Math.round(Style.bar.iconFont * 0.92))
   readonly property int down: (counts.errored || 0) + (counts.backoff || 0)
   readonly property bool unhealthy: st === "ok" && down > 0
-  readonly property bool quiet: st === "daemon_down" || st === "missing" || st === "old" || st === "pending"
+  readonly property bool quiet: st === "daemon_down" || st === "missing" || st === "old" || st === "daemon_old" || st === "pending"
 
   readonly property string readout: {
     if (st === "missing") return "OX n/a"
     if (st === "old") return "OX old"
+    if (st === "daemon_old") return "OX restart"
     if (st === "daemon_down") return "OX off"
     if (st === "error") return "OX ?"
     if (st !== "ok") return "OX …"
@@ -87,9 +88,9 @@ Panel {
     stdout: StdioCollector {
       onStreamFinished: {
         try {
-          root.data = JSON.parse(text)
+          root.status = JSON.parse(text)
         } catch (e) {
-          root.data = { state: "error", version: null, counts: {}, apps: [], message: "Unreadable helper output" }
+          root.status = { state: "error", version: null, counts: {}, apps: [], message: "Unreadable helper output" }
         }
       }
     }
@@ -110,13 +111,15 @@ Panel {
     labelVisible: false
     hasVisualContent: true
     horizontalMargin: 6
-    tooltipText: root.opened ? "" : (root.st === "ok" ? "OxidePM " + (root.data.version || "") : root.data.message)
+    tooltipText: root.opened ? "" : (root.st === "ok" ? "OxidePM " + (root.status.version || "") : root.status.message)
     fixedWidth: vertical ? -1 : Math.ceil(label.implicitWidth + button.scaledHorizontalMargin * 2)
     fixedHeight: vertical ? Math.ceil(label.implicitHeight + Style.space(8)) : -1
 
     onPressed: function(b) { root.toggle() }
 
     Text {
+
+      textFormat: Text.PlainText
       id: label
       anchors.centerIn: parent
       text: root.readout
@@ -151,9 +154,11 @@ Panel {
         spacing: Style.space(10)
 
         Text {
+
+          textFormat: Text.PlainText
           width: parent.width
           elide: Text.ElideRight
-          text: root.st === "ok" && root.data.version ? "OxidePM " + root.data.version : "OxidePM"
+          text: root.st === "ok" && root.status.version ? "OxidePM " + root.status.version : "OxidePM"
           color: root.fg
           font.family: root.ff
           font.pixelSize: Style.font.title
@@ -167,18 +172,21 @@ Panel {
           spacing: Style.space(6)
 
           Text {
+
+            textFormat: Text.PlainText
             width: parent.width
             wrapMode: Text.Wrap
             color: root.st === "error" ? root.bad : root.fg
             font.family: root.ff
             font.pixelSize: Style.font.bodySmall
             text: root.st === "missing" ? "OxidePM is not installed. Install it with this line (select and copy; the widget never runs it):"
-                : root.st === "old" ? "Needs OxidePM 0.5 or newer" + (root.data.version ? " (found " + root.data.version + ")" : "")
+                : root.st === "old" ? "Needs OxidePM 0.5 or newer" + (root.status.version ? " (found " + root.status.version + ")" : "")
                 : root.st === "daemon_down" ? "OxidePM daemon is not running"
                 : root.st === "pending" ? "Reading status…"
-                : (root.data.message || "OxidePM status could not be read")
+                : (root.status.message || "OxidePM status could not be read")
           }
           Text {
+            textFormat: Text.PlainText
             visible: root.st === "daemon_down"
             width: parent.width
             wrapMode: Text.Wrap
@@ -188,6 +196,7 @@ Panel {
             font.pixelSize: Style.font.caption
           }
           TextEdit {
+            textFormat: TextEdit.PlainText
             visible: root.st === "missing" || root.st === "daemon_down"
             width: parent.width
             readOnly: true
@@ -203,6 +212,7 @@ Panel {
 
         // ---------- App list ----------
         Text {
+          textFormat: Text.PlainText
           visible: root.st === "ok" && root.apps.length === 0
           width: parent.width
           wrapMode: Text.Wrap
@@ -245,6 +255,7 @@ Panel {
                   width: parent.width
                   spacing: Style.space(8)
                   Text {
+                    textFormat: Text.PlainText
                     width: parent.width * 0.4
                     elide: Text.ElideRight
                     text: row.modelData.name
@@ -253,6 +264,7 @@ Panel {
                     font.pixelSize: Style.font.bodySmall
                   }
                   Text {
+                    textFormat: Text.PlainText
                     width: parent.width * 0.18
                     text: row.modelData.state
                     color: root.stateColor(row.modelData.state)
@@ -260,6 +272,7 @@ Panel {
                     font.pixelSize: Style.font.bodySmall
                   }
                   Text {
+                    textFormat: Text.PlainText
                     width: parent.width * 0.16
                     text: row.modelData.restarts + " restarts"
                     color: root.dim
@@ -267,6 +280,7 @@ Panel {
                     font.pixelSize: Style.font.caption
                   }
                   Text {
+                    textFormat: Text.PlainText
                     width: parent.width * 0.18
                     horizontalAlignment: Text.AlignRight
                     text: root.fmtBytes(row.modelData.memory_bytes)
@@ -276,6 +290,7 @@ Panel {
                   }
                 }
                 Text {
+                  textFormat: Text.PlainText
                   id: sub
                   visible: text !== ""
                   anchors.top: top.bottom
