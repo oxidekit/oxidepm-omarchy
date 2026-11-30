@@ -139,7 +139,17 @@ class StatusTests(Base):
         fake_binary(self.bindir, status_err="Error: permission denied", status_code=1)
         out = self.run_helper()
         self.assertEqual(out["state"], "error")
-        self.assertIn("permission denied", out["message"])
+        self.assertNotIn("permission denied", out["message"])
+        self.assertEqual(out["message"], "oxidepm status failed")
+
+    def test_old_daemon_new_client(self):
+        for text in ("Error: the running daemon is an older oxidepm; run `oxidepm kill` and retry",
+                     "Error: daemon closed the connection without answering"):
+            fake_binary(self.bindir, status_err=text, status_code=1)
+            out = self.run_helper()
+            self.assertEqual(out["state"], "daemon_old")
+            self.assertIn("Restart the daemon", out["message"])
+            self.assertNotIn("kill", out["message"])
 
     def test_malformed_json(self):
         fake_binary(self.bindir, status_out=self.fixture("malformed.json"))

@@ -6,13 +6,14 @@ normalized JSON line on stdout. It never starts the daemon and never changes any
 `status --json` is answered by a running daemon only and reports "not running" otherwise.
 
 Output:
-  {"state": "missing|old|daemon_down|ok|error", "version": str|null,
+  {"state": "missing|old|daemon_down|daemon_old|ok|error", "version": str|null,
    "counts": {online, starting, backoff, errored, stopped, held},
    "apps": [{name, state, restarts, cpu, memory_bytes, last_exit, hold_reason, waiting_reason}],
    "message": str}
 
 Counts: online = running; starting = starting, building, waiting; backoff = backoff;
-errored = errored, unhealthy; stopped = stopped, stopping; held = apps with an active hold
+errored = errored and unhealthy (the bar shows these, with backoff, as "down");
+stopped = stopped, stopping; held = apps with an active hold
 (also counted in their state bucket).
 """
 import json
@@ -176,7 +177,10 @@ def collect():
     if code != 0:
         if "daemon is not running" in (out + err).lower():
             return result("daemon_down", "OxidePM daemon is not running", version)
-        return result("error", clean(err.strip().splitlines()[-1] if err.strip() else "oxidepm status failed", REASON_CAP), version)
+        low = (out + err).lower()
+        if "older oxidepm" in low or "closed the connection without answering" in low:
+            return result("daemon_old", "Running daemon is older than the installed oxidepm. Restart the daemon when convenient.", version)
+        return result("error", "oxidepm status failed", version)
     try:
         doc = json.loads(out)
     except ValueError:
