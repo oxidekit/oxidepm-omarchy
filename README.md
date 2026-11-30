@@ -1,8 +1,6 @@
 # OxidePM bar widget for Omarchy
 
-Shows the state of your [OxidePM](https://github.com/oxidekit/oxidepm) apps in the Omarchy bar, for example `OX 4 up` or `OX 3 up 1 down`. The text turns red when an app is errored or in backoff, and is dimmed when OxidePM is missing or its daemon is not running. Click it for a popup with each app's state, restart count, memory, hold or wait reason and last exit.
-
-![Screenshot placeholder: bar readout and popup](docs/screenshot.png)
+Shows the state of your [OxidePM](https://github.com/oxidekit/oxidepm) apps in the Omarchy bar, for example `OX 4 up` or `OX 3 up 1 down`. The text turns red when an app is errored, unhealthy or in backoff (all counted as "down"), and is dimmed when OxidePM is missing or its daemon is not running. Click it for a popup with each app's state, restart count, memory, hold or wait reason and last exit.
 
 This is a third-party add-on. It is not part of Omarchy and is not endorsed by it.
 
@@ -20,11 +18,12 @@ The one file that runs outside the shell is `bin/oxidepm-widget-status` (Python 
 | Readout | Meaning |
 | --- | --- |
 | `OX 4 up` | Four apps are running. |
-| `OX 3 up 1 down` | One app is errored or in backoff (red). |
+| `OX 3 up 1 down` | One app is errored, unhealthy or in backoff (red). "down" covers all three. |
 | `... 1 held` | One app has an active hold. |
 | `OX none` | OxidePM is running with no apps registered. |
 | `OX off` | The OxidePM daemon is not running. |
 | `OX old` | OxidePM is older than 0.5. |
+| `OX restart` | The running daemon is older than the installed `oxidepm`; restart it when convenient. |
 | `OX n/a` | `oxidepm` was not found. |
 | `OX ?` | `oxidepm status --json` failed or returned something unexpected; click for the message. |
 
