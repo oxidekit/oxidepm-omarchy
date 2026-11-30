@@ -219,7 +219,9 @@ class RealOutputTest(Base):
         fake_binary(self.bindir, status_out=real)
         out = self.run_helper()
         self.assertEqual(out["state"], "ok")
-        self.assertGreaterEqual(len(out["apps"]), 1)
+        self.assertEqual([(a["name"], a["state"]) for a in out["apps"]], [("tiny", "running"), ("flaky", "backoff")])
+        self.assertEqual(out["counts"]["backoff"], 1)
+        self.assertEqual(out["apps"][1]["last_exit"], "code 3")
 
 
 if __name__ == "__main__":
