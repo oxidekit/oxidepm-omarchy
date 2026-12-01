@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Procfile import-and-start helper for the OxidePM Omarchy bar widget.
+
+  oxidepm-widget-import preview DIR
+  oxidepm-widget-import apply DIR --fingerprint HEX
+
+preview shows what an import would create (nothing is written). apply imports the Procfile
+into oxidepm.config.toml and starts it, but only if the Procfile is byte-for-byte the one that
+was previewed. It runs `oxidepm --version`, `oxidepm import procfile` and `oxidepm start`,
+never through a shell and never with --force. It prints exactly one JSON line and exits 0.
+
+States: ready (preview only), started, refused, import_failed, start_failed, error.
+"""
+import hashlib
+import json
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unicodedata
+
+MIN_VERSION = (0, 5, 0)
+MAX_PROCFILE = 64 * 1024
+MAX_OUTPUT = 1024 * 1024
+MAX_APPS = 20
+COMMAND_CAP = 200
+NAME_CAP = 64
+MESSAGE_CAP = 160
+VERSION_TIMEOUT = 3
+PREVIEW_TIMEOUT = 10
+IMPORT_TIMEOUT = 20
+START_TIMEOUT = 60
+CONFIG_NAME = "oxidepm.config.toml"
+SEARCH_DIRS = ("~/.local/bin", "~/.cargo/bin", "/usr/local/bin", "/usr/bin")
+ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "XDG_RUNTIME_DIR", "OXIDEPM_HOME")
+
+
+class Refuse(Exception):
+    def __init__(self, state, message):
+        super().__init__(message)
+        self.state = state
+        self.message = message
+
+
+def clean(value, cap):
+    """Untrusted text: drop control and format characters (incl. bidi), collapse space, cap length."""
+    if value is None:
+        return None
+    text = "".join(
+        " " if unicodedata.category(c) in ("Zl", "Zp") or c in "\t\r\n" else c
+        for c in str(value)
+        if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Cn") or c in "\t\r\n"
+    )
+    text = " ".join(text.split())
+    return text[: cap - 1] + "…" if len(text) > cap else text
+
+
+def result(state, message="", **fields):
+    out = {"state": state, "message": message}
+    out.update(fields)
+    return out
+
+
+def owned_by_me(st):
+    return st.st_uid == os.getuid()
+
+
+def child_env():
+    return {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
+
+
+def start_timeout():
+    try:
+        value = float(os.environ.get("OXIDEPM_WIDGET_START_TIMEOUT", ""))
+    except ValueError:
+        return START_TIMEOUT
+    return value if 0 < value <= START_TIMEOUT else START_TIMEOUT
+
+
+def find_binary():
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if d:
+            p = os.path.join(d, "oxidepm")
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
+    for d in SEARCH_DIRS:
+        p = os.path.join(os.path.expanduser(d), "oxidepm")
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def run(cmd, timeout, cwd):
+    """Run without a shell; output goes to temporary files so a detached daemon cannot hold us up."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=err, cwd=cwd,
+                              env=child_env(), timeout=timeout, check=False)
+        out.seek(0)
+        err.seek(0)
+        return (proc.returncode, out.read(MAX_OUTPUT).decode("utf-8", "replace"),
+                err.read(65536).decode("utf-8", "replace"))
+
+
+def first_line(text):
+    for line in text.splitlines():
+        line = clean(line, MESSAGE_CAP)
+        if line:
+            return line
+    return ""
+
+
+def parse_version(text):
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def check_binary(cwd):
+    binary = find_binary()
+    if binary is None:
+        raise Refuse("refused", "oxidepm was not found")
+    try:
+        _, out, _ = run([binary, "--version"], VERSION_TIMEOUT, cwd)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Refuse("refused", "oxidepm --version failed")
+    parsed = parse_version(out)
+    if parsed is None:
+        raise Refuse("refused", "Could not read the oxidepm version")
+    if parsed < MIN_VERSION:
+        raise Refuse("refused", "Needs OxidePM 0.5 or newer")
+    return binary
+
+
+def read_procfile(path):
+    """Open without following links, size-capped; returns the bytes."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise Refuse("refused", "The Procfile cannot be read")
+    with os.fdopen(fd, "rb") as f:
+        data = f.read(MAX_PROCFILE + 1)
+    if len(data) > MAX_PROCFILE:
+        raise Refuse("refused", "The Procfile is larger than 64 KiB")
+    return data
+
+
+def check_dir(raw):
+    """Validate the user's directory. Returns {dir, procfile, config, fingerprint} or a refusal."""
+    try:
+        text = (raw or "").strip()
+        if text == "~" or text.startswith("~/"):
+            text = os.path.expanduser(text)
+        if not text or not os.path.isabs(text):
+            raise Refuse("refused", "Enter an absolute folder path")
+        real = os.path.realpath(text)
+        try:
+            st = os.lstat(real)
+        except OSError:
+            raise Refuse("refused", "That folder does not exist")
+        if not stat.S_ISDIR(st.st_mode):
+            raise Refuse("refused", "That path is not a folder")
+        if not owned_by_me(st):
+            raise Refuse("refused", "That folder is not owned by you")
+        if st.st_mode & 0o002:
+            raise Refuse("refused", "That folder is writable by everyone")
+        procfile = None
+        for name in ("Procfile.dev", "Procfile"):
+            candidate = os.path.join(real, name)
+            if os.path.lexists(candidate):
+                procfile = candidate
+                break
+        if procfile is None:
+            raise Refuse("refused", "No Procfile.dev or Procfile in that folder")
+        pst = os.lstat(procfile)
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISREG(pst.st_mode):
+            raise Refuse("refused", "The Procfile must be a regular file")
+        if pst.st_size > MAX_PROCFILE:
+            raise Refuse("refused", "The Procfile is larger than 64 KiB")
+        config = os.path.join(real, CONFIG_NAME)
+        if os.path.lexists(config):
+            raise Refuse("refused", CONFIG_NAME + " already exists here. Start it from a terminal: "
+                         "oxidepm start " + CONFIG_NAME)
+        return {"dir": real, "procfile": procfile, "config": config,
+                "fingerprint": hashlib.sha256(read_procfile(procfile)).hexdigest()}
+    except Refuse as r:
+        return result(r.state, r.message)
+
+
+def load_apps(text):
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        raise Refuse("refused", "The importer returned something unexpected")
+    rows = doc.get("apps")
+    if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
+        raise Refuse("refused", "No processes found in the Procfile")
+    if len(rows) > MAX_APPS:
+        raise Refuse("refused", "More than 20 processes in the Procfile")
+    return rows
+
+
+def project_of(rows, directory):
+    tags = rows[0].get("tags")
+    tag = clean(tags[0], NAME_CAP) if isinstance(tags, list) and tags else ""
+    return tag or clean(os.path.basename(directory), NAME_CAP) or "project"
+
+
+def preview(info, binary):
+    code, out, err = run([binary, "import", "procfile", "--stdout", info["procfile"]],
+                         PREVIEW_TIMEOUT, info["dir"])
+    if code != 0:
+        raise Refuse("refused", first_line(err) or "The importer refused this Procfile")
+    rows = load_apps(out)
+    apps = []
+    for row in rows:
+        args = row.get("args")
+        command = args[1] if isinstance(args, list) and len(args) > 1 else ""
+        port = row.get("port")
+        apps.append({
+            "name": clean(row.get("name"), NAME_CAP) or "(unnamed)",
+            "command": clean(command, COMMAND_CAP),
+            "port": port if isinstance(port, int) and not isinstance(port, bool) else None,
+        })
+    project = project_of(rows, info["dir"])
+    return result(
+        "ready", "", dir=info["dir"], procfile=info["procfile"], project=project, tag=project,
+        config_path=info["config"], fingerprint=info["fingerprint"], apps=apps,
+        commands=["oxidepm import procfile " + shlex.quote(info["procfile"]),
+                  "oxidepm start " + shlex.quote(info["config"])])
+
+
+def apply(info, binary, fingerprint):
+    if info["fingerprint"] != fingerprint:
+        raise Refuse("refused", "The Procfile changed after the preview. Preview it again.")
+    try:
+        code, _, err = run([binary, "import", "procfile", info["procfile"]], IMPORT_TIMEOUT, info["dir"])
+    except subprocess.TimeoutExpired:
+        raise Refuse("import_failed", "Import did not finish in 20 seconds")
+    if code != 0:
+        raise Refuse("import_failed", first_line(err) or "The import failed")
+    retry = "oxidepm start " + shlex.quote(info["config"])
+    try:
+        with open(info["config"], "rb") as f:
+            rows = load_apps(f.read(MAX_OUTPUT).decode("utf-8", "replace"))
+    except (OSError, Refuse):
+        raise Refuse("start_failed", "The import did not write a usable config file. Check " + CONFIG_NAME)
+    tag = project_of(rows, info["dir"])
+    try:
+        code, _, err = run([binary, "start", info["config"]], start_timeout(), info["dir"])
+    except subprocess.TimeoutExpired:
+        raise Refuse("start_failed", "Start did not finish in 60 seconds; check oxidepm status. "
+                     "The config file was written; retry with: " + retry)
+    if code != 0:
+        raise Refuse("start_failed", (first_line(err) or "Start failed") +
+                     ". The config file was written; retry with: " + retry)
+    n = len(rows)
+    return result("started", "Started %d app%s" % (n, "" if n == 1 else "s"), config_path=info["config"],
+                  tag=tag, stop_line="oxidepm stop " + shlex.quote("@" + tag))
+
+
+def handle(argv):
+    mode = argv[0] if argv else ""
+    fingerprint = None
+    if mode == "preview" and len(argv) == 2:
+        pass
+    elif mode == "apply" and len(argv) == 4 and argv[2] == "--fingerprint":
+        fingerprint = argv[3].strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+            return result("refused", "The preview fingerprint is not valid")
+    else:
+        return result("refused", "Usage: oxidepm-widget-import preview DIR | apply DIR --fingerprint HEX")
+    info = check_dir(argv[1])
+    if "state" in info:
+        return info
+    try:
+        binary = check_binary(info["dir"])
+        return preview(info, binary) if fingerprint is None else apply(info, binary, fingerprint)
+    except Refuse as r:
+        return result(r.state, r.message)
+    except subprocess.TimeoutExpired:
+        return result("refused", "oxidepm did not answer in time")
+
+
+def main(argv=None):
+    try:
+        out = handle(sys.argv[1:] if argv is None else argv)
+    except Exception as exc:  # last resort: the widget must always get one valid line
+        out = result("error", clean("helper failed: " + type(exc).__name__, MESSAGE_CAP))
+    sys.stdout.write(json.dumps(out, separators=(",", ":"), ensure_ascii=True) + "\n")
+
+
+if __name__ == "__main__":
+    main()
