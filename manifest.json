@@ -4,7 +4,7 @@
   "name": "OxidePM",
   "version": "0.1.0",
   "author": "NayiemW",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "description": "OxidePM process status in the bar: how many apps are up, red when an app is errored, unhealthy or restarting in backoff. Read-only.",
   "kinds": [
     "bar-widget"

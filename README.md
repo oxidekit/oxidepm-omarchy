@@ -80,4 +80,4 @@ runs the helper tests (fixture JSON and fake `oxidepm` binaries; set `TMPDIR` if
 
 ## License
 
-MIT, see `LICENSE`.
+Apache License 2.0, see `LICENSE`.
