@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.oxidekit.oxidepm",
   "name": "OxidePM",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "NayiemW",
   "license": "Apache-2.0",
-  "description": "OxidePM process status in the bar: how many apps are up, red when an app is errored, unhealthy or restarting in backoff. Read-only.",
+  "description": "OxidePM process status in the bar, with a Procfile preview and confirmation before importing and starting apps.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "OxidePM",
-    "description": "Shows OxidePM app counts from `oxidepm status --json`; click for per-app state, restarts, memory, hold or wait reason and last exit.",
+    "description": "Shows OxidePM app counts and per-app details. Open the panel to preview a Procfile and confirm the import and start.",
     "category": "Developer Tools",
     "aliases": [
       "oxidepm",
