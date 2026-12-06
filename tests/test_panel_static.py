@@ -36,3 +36,13 @@ class PanelStaticTests(unittest.TestCase):
         # The confirmation label must tell the user how many apps they are starting.
         self.assertRegex(self.panel, r'Button\s*\{\s*id:\s*applyButton\b[^{}]*'
                          r'text:\s*"Import and start "\s*\+\s*root\.previewApps\.length\b')
+
+    def test_install_line_uses_stable_installer(self):
+        # The copyable install command targets the latest stable release without pinning an RC.
+        expected = "curl -fsSL https://raw.githubusercontent.com/oxidekit/oxidepm/prod/scripts/install.sh | sh"
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f'readonly property string installLine: "{expected}"', self.panel)
+        self.assertNotIn("OXIDEPM_VERSION=", self.panel)
+        self.assertIn(expected, readme)
+        self.assertNotIn("OXIDEPM_VERSION=", readme)
+        self.assertNotRegex(readme, r"0\.5\.0-rc\.\d+")

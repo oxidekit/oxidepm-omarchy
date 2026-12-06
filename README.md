@@ -31,16 +31,18 @@ Starting, building and waiting apps are listed in the popup but not in the bar t
 ## Requirements
 
 - Omarchy with the plugin system (`omarchy plugin add`).
-- OxidePM 0.5.0 or newer (pre-releases such as `0.5.0-rc.3` count) on Linux. Older releases print a different `status --json` format and are reported as `OX old`.
+- OxidePM 0.5.0 or newer on Linux (`x86_64` and `aarch64`, glibc). Older releases print a different `status --json` format and are reported as `OX old`.
 - `python3` on `PATH`.
 
 The helpers look for `oxidepm` on `PATH`, then in `~/.local/bin`, `~/.cargo/bin`, `/usr/local/bin` and `/usr/bin`.
 
-Until 0.5.0 is the latest release, the install script needs the version named, for example:
+Install the latest OxidePM release with:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/oxidekit/oxidepm/prod/scripts/install.sh | OXIDEPM_VERSION=0.5.0-rc.3 sh
+curl -fsSL https://raw.githubusercontent.com/oxidekit/oxidepm/prod/scripts/install.sh | sh
 ```
+
+An Arch AUR package (`yay -S oxidepm`) is not published yet.
 
 ## Install
 

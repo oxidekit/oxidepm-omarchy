@@ -19,7 +19,7 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  readonly property string installLine: "curl -fsSL https://raw.githubusercontent.com/oxidekit/oxidepm/prod/scripts/install.sh | OXIDEPM_VERSION=0.5.0-rc.3 sh"
+  readonly property string installLine: "curl -fsSL https://raw.githubusercontent.com/oxidekit/oxidepm/prod/scripts/install.sh | sh"
   readonly property string startLine: "oxidepm resurrect"
   readonly property string helper: decodeURIComponent(Qt.resolvedUrl("bin/oxidepm-widget-status").toString().replace(/^file:\/\//, ""))
   readonly property string importHelper: decodeURIComponent(Qt.resolvedUrl("bin/oxidepm-widget-import").toString().replace(/^file:\/\//, ""))
