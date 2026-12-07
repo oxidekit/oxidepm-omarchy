@@ -1,3 +1,5 @@
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -100,9 +102,22 @@ class StatusTests(Base):
         self.assertEqual(out["apps"], [])
 
     def test_missing_binary(self):
-        if os.path.exists("/usr/bin/oxidepm") or os.path.exists("/usr/local/bin/oxidepm"):
-            self.skipTest("a system oxidepm is installed")
-        out = self.run_helper()
+        # Runs in-process with the fallback directories emptied, so an oxidepm installed on the
+        # test machine cannot be found and the test needs no skip.
+        loader = importlib.machinery.SourceFileLoader("widget_status", HELPER)
+        spec = importlib.util.spec_from_loader("widget_status", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        mod.SEARCH_DIRS = ()
+        saved = os.environ.get("PATH")
+        os.environ["PATH"] = self.bindir
+        try:
+            out = mod.collect()
+        finally:
+            if saved is None:
+                del os.environ["PATH"]
+            else:
+                os.environ["PATH"] = saved
         self.assert_shape(out)
         self.assertEqual(out["state"], "missing")
 

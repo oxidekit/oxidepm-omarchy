@@ -307,10 +307,27 @@ class RefusalTests(Base):
                          "oxidepm start oxidepm.config.toml")
 
     def test_missing_binary(self):
+        # Runs in-process with the fallback directories emptied, so an oxidepm installed on the
+        # test machine (for example /usr/bin/oxidepm) can neither be found nor run.
         self.procfile()
-        out = self.preview(path=os.path.join(self.dir, "empty"))
+        mod = load_module()
+        mod.SEARCH_DIRS = ()
+        saved = os.environ.get("PATH")
+        os.environ["PATH"] = os.path.join(self.dir, "empty")
+        try:
+            out = mod.handle(["preview", self.proj])
+        finally:
+            if saved is None:
+                del os.environ["PATH"]
+            else:
+                os.environ["PATH"] = saved
         self.assertEqual(out["state"], "refused")
         self.assertEqual(out["message"], "oxidepm was not found")
+        self.assertEqual(self.calls(), [])
+
+    def test_fallback_directories_include_the_system_bin(self):
+        # The isolation above must not hide a real lookup path from the helper.
+        self.assertIn("/usr/bin", load_module().SEARCH_DIRS)
 
     def test_old_binary(self):
         self.procfile()
