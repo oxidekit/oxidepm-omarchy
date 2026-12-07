@@ -2,6 +2,13 @@
 
 All notable changes to this plugin are documented in this file.
 
+## 0.3.0
+
+- Add expandable per-app detail drawers showing PID, CPU, process count, last output age, health failures, and hold expiry.
+- Add on-demand bounded log tails (`oxidepm logs <app> --lines 30 --json`, scrubbed and plain-text rendered) and confirmed single-app `Restart` / `Start` / `Stop` actions via `bin/oxidepm-widget-action`.
+- Add read-only pending approval counts and popup details (`oxidepm approvals list --json`) with copyable terminal commands (`show` and `approve`), preserving interactive TTY approval rules.
+- Add opt-in local Sentinel `feed.json` watching via `Commons.WatchedFile` (`watchSentinel`, default off) and opt-in debounced desktop crash notifications via `omarchy-notification-send` (`desktopNotifications`, default off).
+
 ## 0.2.1
 
 - Align bar and popup styling with Omarchy 4.6 theme surfaces (`barForeground` on the bar and `popups.text` in the panel).

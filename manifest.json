@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.oxidekit.oxidepm",
   "name": "OxidePM",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "author": "NayiemW",
   "license": "Apache-2.0",
-  "description": "OxidePM process status in the bar, with a Procfile preview and confirmation before importing and starting apps.",
+  "description": "OxidePM process status in the bar, with per-app logs and confirmed controls, pending approvals, Procfile import, and optional Sentinel alerts.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "OxidePM",
-    "description": "Shows OxidePM app counts and per-app details. Open the panel to preview a Procfile and confirm the import and start.",
+    "description": "Shows OxidePM app counts, per-app details, bounded logs, confirmed restart/stop controls, pending approvals, Procfile import, and optional Sentinel alerts.",
     "category": "Developer Tools",
     "aliases": [
       "oxidepm",
@@ -24,7 +24,10 @@
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
-      "refreshIntervalSec": 5
+      "refreshIntervalSec": 5,
+      "showApprovals": true,
+      "watchSentinel": false,
+      "desktopNotifications": false
     },
     "schema": [
       {
@@ -35,6 +38,24 @@
         "max": 600,
         "step": 1,
         "defaultValue": 5
+      },
+      {
+        "key": "showApprovals",
+        "type": "boolean",
+        "label": "Show pending approvals",
+        "defaultValue": true
+      },
+      {
+        "key": "watchSentinel",
+        "type": "boolean",
+        "label": "Watch local Sentinel feed.json",
+        "defaultValue": false
+      },
+      {
+        "key": "desktopNotifications",
+        "type": "boolean",
+        "label": "Desktop alerts on new crashes",
+        "defaultValue": false
       }
     ]
   }
