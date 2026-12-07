@@ -31,34 +31,74 @@ Panel {
   property bool refreshPending: false
 
   property var importResult: null
+  // The folder typed in the panel. The field lives in the panel's lazily built content,
+  // so the text is kept here for the preview command.
+  property string folderText: ""
   readonly property bool canImport: st === "ok" || st === "daemon_down"
   readonly property var preview: importResult && importResult.state === "ready" ? importResult : null
   readonly property var previewApps: preview ? preview.apps : []
   readonly property var unreadableImport: ({ state: "error", message: "Unreadable helper output" })
 
-  readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
-  readonly property color dim: Qt.rgba(fg.r, fg.g, fg.b, 0.6)
-  readonly property color bad: root.bar && root.bar.urgent ? root.bar.urgent : Commons.Color.urgent
+  // A vertical bar is 28 px wide, so the readout drops to a short two-line form there.
+  property bool compact: button.vertical
+
+  // Popup colors follow the theme's popup surface; the bar label takes the bar's own
+  // foreground through WidgetButton, which also follows a clear or glassy bar.
+  readonly property color popupText: Commons.Color.popups.text
+  readonly property color dim: Qt.alpha(popupText, 0.6)
+  readonly property color bad: Commons.Color.urgent
   readonly property string ff: root.bar ? root.bar.fontFamily : Style.font.family
-  readonly property int valueSize: Math.max(9, Math.round(Style.bar.iconFont * 0.92))
   readonly property int down: (counts.errored || 0) + (counts.backoff || 0)
   readonly property bool unhealthy: st === "ok" && down > 0
   readonly property bool quiet: st === "daemon_down" || st === "missing" || st === "old" || st === "daemon_old" || st === "pending"
 
-  readonly property string readout: {
-    if (st === "missing") return "OX n/a"
-    if (st === "old") return "OX old"
-    if (st === "daemon_old") return "OX restart"
-    if (st === "daemon_down") return "OX off"
-    if (st === "error") return "OX ?"
-    if (st !== "ok") return "OX …"
-    if (apps.length === 0) return "OX none"
-    var s = "OX " + (counts.online || 0) + " up"
-    if (down > 0) s += " " + down + " down"
-    if ((counts.held || 0) > 0) s += " " + counts.held + " held"
-    return s
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  function num(value) { return Commons.I18n.formatNumber(value) }
+
+  // Fills %1, %2, ... in one pass, so a value that itself contains "%2" is never filled again.
+  function fill(template, values) {
+    return String(template).replace(/%(\d)/g, function(marker, n) {
+      var value = values[Number(n) - 1]
+      return value === undefined ? marker : String(value)
+    })
   }
-  readonly property color readoutColor: unhealthy ? bad : (quiet ? dim : fg)
+
+  function readoutFor(short) {
+    var key = short ? "compact." : "bar."
+    if (st === "missing") return strings.t(key + "missing")
+    if (st === "old") return strings.t(key + "old")
+    if (st === "daemon_old") return strings.t(key + "restart")
+    if (st === "daemon_down") return strings.t(key + "off")
+    if (st === "error") return strings.t(key + "error")
+    if (st !== "ok") return strings.t(key + "pending")
+    if (apps.length === 0) return strings.t(key + "none")
+    var up = num(counts.online || 0)
+    var held = counts.held || 0
+    if (short) return down > 0 ? fill(strings.t("compact.down"), [num(down)]) : fill(strings.t("compact.up"), [up])
+    if (down > 0 && held > 0) return fill(strings.t("bar.upDownHeld"), [up, num(down), num(held)])
+    if (down > 0) return fill(strings.t("bar.upDown"), [up, num(down)])
+    if (held > 0) return fill(strings.t("bar.upHeld"), [up, num(held)])
+    return fill(strings.t("bar.up"), [up])
+  }
+
+  readonly property string readout: readoutFor(compact)
+  readonly property string fullReadout: readoutFor(false)
+
+  // Text handed to a shell-owned sink (the bar tooltip) loses angle brackets first, so it can
+  // never be read as markup even if that sink stops forcing plain text.
+  function neutral(text) {
+    return String(text === undefined || text === null ? "" : text).replace(/</g, "\u2039").replace(/>/g, "\u203a")
+  }
+
+  readonly property string tooltip: {
+    if (root.opened) return ""
+    if (st === "ok") {
+      var head = fill(strings.t("tooltip.version"), [status.version || ""])
+      return compact ? head + "\n" + fullReadout : head
+    }
+    return status.message || (compact ? fullReadout : "")
+  }
 
   function refresh(afterImport) {
     if (proc.running) {
@@ -71,8 +111,8 @@ Panel {
   }
 
   function previewFolder() {
-    if (!opened || !canImport || importProc.running || !folderField.text.trim()) return
-    importProc.command = ["python3", root.importHelper, "preview", folderField.text]
+    if (!opened || !canImport || importProc.running || !root.folderText.trim()) return
+    importProc.command = ["python3", root.importHelper, "preview", root.folderText]
     importResult = unreadableImport
     importProc.running = true
   }
@@ -121,11 +161,11 @@ Panel {
   }
 
   function fmtBytes(b) {
-    if (!b) return "0 B"
+    if (!b) return num(0) + " B"
     var u = ["B", "KiB", "MiB", "GiB", "TiB"]
     var i = Math.min(u.length - 1, Math.floor(Math.log(b) / Math.log(1024)))
     var v = b / Math.pow(1024, i)
-    return (i === 0 ? v.toFixed(0) : v.toFixed(v < 10 ? 1 : 0)) + " " + u[i]
+    return Commons.I18n.formatNumber(v, i === 0 ? 0 : (v < 10 ? 1 : 0)) + " " + u[i]
   }
 
   function stateColor(s) {
@@ -134,11 +174,15 @@ Panel {
     return root.dim
   }
 
+  function stateLabel(s) {
+    return strings.t("appState." + s, s)
+  }
+
   function detail(a) {
     var bits = []
-    if (a.hold_reason) bits.push("held: " + a.hold_reason)
-    if (a.waiting_reason) bits.push("waiting: " + a.waiting_reason)
-    if (a.last_exit) bits.push("last exit " + a.last_exit)
+    if (a.hold_reason) bits.push(strings.t("app.held").arg(a.hold_reason))
+    if (a.waiting_reason) bits.push(strings.t("app.waiting").arg(a.waiting_reason))
+    if (a.last_exit) bits.push(strings.t("app.lastExit").arg(a.last_exit))
     return bits.join(" · ")
   }
 
@@ -171,9 +215,10 @@ Panel {
     }
   }
 
+  // Polls only once the widget sits on a bar; a widget created anywhere else starts no processes.
   Timer {
     interval: Math.max(2, Number(root.setting("refreshIntervalSec", 5))) * 1000
-    running: true
+    running: root.bar !== null
     repeat: true
     triggeredOnStart: true
     onTriggered: root.refresh()
@@ -183,25 +228,15 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    labelVisible: false
-    hasVisualContent: true
+    foreground: root.barForeground
+    fontSize: button.vertical ? Style.font.caption : Style.font.body
+    text: root.readout
+    active: root.unhealthy
+    dimmed: root.quiet
     horizontalMargin: 6
-    tooltipText: root.opened ? "" : (root.st === "ok" ? "OxidePM " + (root.status.version || "") : root.status.message)
-    fixedWidth: vertical ? -1 : Math.ceil(label.implicitWidth + button.scaledHorizontalMargin * 2)
-    fixedHeight: vertical ? Math.ceil(label.implicitHeight + Style.space(8)) : -1
+    tooltipText: root.neutral(root.tooltip)
 
     onPressed: function(b) { root.toggle() }
-
-    Text {
-
-      textFormat: Text.PlainText
-      id: label
-      anchors.centerIn: parent
-      text: root.readout
-      color: root.readoutColor
-      font.family: root.ff
-      font.pixelSize: root.valueSize
-    }
   }
 
   KeyboardPanel {
@@ -210,12 +245,13 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    focusTarget: keyCatcher
+    focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(460))
-    contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(640))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(640))
 
-    PanelKeyCatcher {
+    content: PanelKeyCatcher {
       id: keyCatcher
+      implicitHeight: column.implicitHeight
       anchors.fill: parent
       enabled: panel.open
       blocked: folderField.activeFocus
@@ -242,12 +278,11 @@ Panel {
           spacing: Style.space(10)
 
           Text {
-
             textFormat: Text.PlainText
             width: parent.width
             elide: Text.ElideRight
-            text: root.st === "ok" && root.status.version ? "OxidePM " + root.status.version : "OxidePM"
-            color: root.fg
+            text: root.st === "ok" && root.status.version ? strings.t("title.version").arg(root.status.version) : strings.t("title")
+            color: root.popupText
             font.family: root.ff
             font.pixelSize: Style.font.title
             font.bold: true
@@ -260,25 +295,24 @@ Panel {
             spacing: Style.space(6)
 
             Text {
-
               textFormat: Text.PlainText
               width: parent.width
               wrapMode: Text.Wrap
-              color: root.st === "error" ? root.bad : root.fg
+              color: root.st === "error" ? root.bad : root.popupText
               font.family: root.ff
               font.pixelSize: Style.font.bodySmall
-              text: root.st === "missing" ? "OxidePM is not installed. Install it with this line (select and copy; the widget never runs it):"
-                  : root.st === "old" ? "Needs OxidePM 0.5 or newer" + (root.status.version ? " (found " + root.status.version + ")" : "")
-                  : root.st === "daemon_down" ? "OxidePM daemon is not running"
-                  : root.st === "pending" ? "Reading status…"
-                  : (root.status.message || "OxidePM status could not be read")
+              text: root.st === "missing" ? strings.t("state.missing")
+                  : root.st === "old" ? (root.status.version ? strings.t("state.oldFound").arg(root.status.version) : strings.t("state.old"))
+                  : root.st === "daemon_down" ? strings.t("state.daemonDown")
+                  : root.st === "pending" ? strings.t("state.pending")
+                  : (root.status.message || strings.t("state.unreadable"))
             }
             Text {
               textFormat: Text.PlainText
               visible: root.st === "daemon_down"
               width: parent.width
               wrapMode: Text.Wrap
-              text: "Start it from a terminal (select and copy):"
+              text: strings.t("state.startHint")
               color: root.dim
               font.family: root.ff
               font.pixelSize: Style.font.caption
@@ -291,7 +325,7 @@ Panel {
               selectByMouse: true
               wrapMode: TextEdit.Wrap
               text: root.st === "missing" ? root.installLine : root.startLine
-              color: root.fg
+              color: root.popupText
               selectionColor: Commons.Color.accent
               font.family: root.ff
               font.pixelSize: Style.font.bodySmall
@@ -304,7 +338,7 @@ Panel {
             visible: root.st === "ok" && root.apps.length === 0
             width: parent.width
             wrapMode: Text.Wrap
-            text: "No apps are registered."
+            text: strings.t("apps.none")
             color: root.dim
             font.family: root.ff
             font.pixelSize: Style.font.bodySmall
@@ -312,7 +346,7 @@ Panel {
 
           PanelSeparator {
             visible: root.st === "ok" && root.apps.length > 0
-            foreground: root.fg
+            foreground: root.popupText
           }
 
           Flickable {
@@ -347,14 +381,15 @@ Panel {
                       width: parent.width * 0.4
                       elide: Text.ElideRight
                       text: row.modelData.name
-                      color: root.fg
+                      color: root.popupText
                       font.family: root.ff
                       font.pixelSize: Style.font.bodySmall
                     }
                     Text {
                       textFormat: Text.PlainText
                       width: parent.width * 0.18
-                      text: row.modelData.state
+                      elide: Text.ElideRight
+                      text: root.stateLabel(row.modelData.state)
                       color: root.stateColor(row.modelData.state)
                       font.family: root.ff
                       font.pixelSize: Style.font.bodySmall
@@ -362,7 +397,8 @@ Panel {
                     Text {
                       textFormat: Text.PlainText
                       width: parent.width * 0.16
-                      text: row.modelData.restarts + " restarts"
+                      elide: Text.ElideRight
+                      text: strings.tn("app.restarts", row.modelData.restarts).arg(root.num(row.modelData.restarts))
                       color: root.dim
                       font.family: root.ff
                       font.pixelSize: Style.font.caption
@@ -399,7 +435,7 @@ Panel {
 
           PanelSeparator {
             visible: root.canImport
-            foreground: root.fg
+            foreground: root.popupText
           }
 
           Column {
@@ -409,10 +445,10 @@ Panel {
 
             Text {
               textFormat: Text.PlainText
-              text: "Start a project from a Procfile"
+              text: strings.t("import.title")
               width: parent.width
               wrapMode: Text.Wrap
-              color: root.fg
+              color: root.popupText
               font.family: root.ff
               font.pixelSize: Style.font.body
               font.bold: true
@@ -420,7 +456,7 @@ Panel {
 
             Text {
               textFormat: Text.PlainText
-              text: "Folder with a Procfile.dev or Procfile"
+              text: strings.t("import.folderHint")
               width: parent.width
               wrapMode: Text.Wrap
               color: root.dim
@@ -435,12 +471,17 @@ Panel {
               TextField {
                 id: folderField
                 width: Math.max(1, parent.width - previewButton.width - parent.spacing)
-                placeholderText: "/home/you/code/myapp"
+                placeholderText: strings.t("import.placeholder")
                 maximumLength: 4096
                 readOnly: importProc.running
-                foreground: root.fg
+                foreground: root.popupText
                 font.family: root.ff
-                onTextChanged: root.importResult = null
+                onTextChanged: {
+                  if (root.folderText !== text) {
+                    root.folderText = text
+                    root.importResult = null
+                  }
+                }
                 onAccepted: root.previewFolder()
                 Keys.onEscapePressed: root.close()
               }
@@ -448,10 +489,10 @@ Panel {
               Button {
                 id: previewButton
                 anchors.verticalCenter: folderField.verticalCenter
-                text: "Preview"
-                foreground: root.fg
+                text: strings.t("import.preview")
+                foreground: root.popupText
                 bordered: true
-                enabled: !importProc.running && folderField.text.trim() !== ""
+                enabled: !importProc.running && root.folderText.trim() !== ""
                 opacity: enabled ? 1 : 0.55
                 onClicked: root.previewFolder()
               }
@@ -462,9 +503,9 @@ Panel {
               visible: importProc.running || (root.importResult !== null && root.preview === null)
               width: parent.width
               wrapMode: Text.Wrap
-              text: importProc.running ? (importProc.command[2] === "preview" ? "Previewing…" : "Importing and starting…")
+              text: importProc.running ? (importProc.command[2] === "preview" ? strings.t("import.previewing") : strings.t("import.applying"))
                                       : root.importResult ? root.importResult.message : ""
-              color: root.fg
+              color: root.popupText
               font.family: root.ff
               font.pixelSize: Style.font.bodySmall
             }
@@ -474,7 +515,7 @@ Panel {
               visible: !importProc.running && root.importResult !== null && root.importResult.state === "started"
               width: parent.width
               wrapMode: Text.Wrap
-              text: visible ? "Stop them later with: " + root.importResult.stop_line : ""
+              text: visible ? strings.t("import.stopLater").arg(root.importResult.stop_line) : ""
               color: root.dim
               font.family: root.ff
               font.pixelSize: Style.font.bodySmall
@@ -501,9 +542,8 @@ Panel {
                   textFormat: Text.PlainText
                   width: parent.width
                   wrapMode: Text.Wrap
-                  text: root.preview ? "Importing will write oxidepm.config.toml in " + root.preview.dir
-                      + ". Starting will run these commands as you, with your permissions, and OxidePM will keep them running after you close the terminal. If the OxidePM daemon is not running, starting launches it." : ""
-                  color: root.fg
+                  text: root.preview ? strings.t("import.consent").arg(root.preview.dir) : ""
+                  color: root.popupText
                   font.family: root.ff
                   font.pixelSize: Style.font.bodySmall
                 }
@@ -520,8 +560,10 @@ Panel {
                       textFormat: Text.PlainText
                       width: parent.width
                       wrapMode: Text.Wrap
-                      text: previewApp.modelData.name + " · " + (previewApp.modelData.port === null ? "No port" : "Port " + previewApp.modelData.port)
-                      color: root.fg
+                      text: root.fill(strings.t("import.appLine"), [previewApp.modelData.name,
+                            previewApp.modelData.port === null ? strings.t("import.noPort")
+                            : root.fill(strings.t("import.port"), [root.num(previewApp.modelData.port)])])
+                      color: root.popupText
                       font.family: root.ff
                       font.pixelSize: Style.font.bodySmall
                       font.bold: true
@@ -548,7 +590,7 @@ Panel {
                   selectByMouse: true
                   wrapMode: TextEdit.Wrap
                   text: root.preview ? root.preview.commands.join("\n") : ""
-                  color: root.fg
+                  color: root.popupText
                   selectionColor: Commons.Color.accent
                   font.family: root.ff
                   font.pixelSize: Style.font.bodySmall
@@ -559,7 +601,7 @@ Panel {
                   textFormat: Text.PlainText
                   width: parent.width
                   wrapMode: Text.Wrap
-                  text: root.preview ? "Stop them later with: oxidepm stop @" + root.preview.tag : ""
+                  text: root.preview ? strings.t("import.stopLater").arg("oxidepm stop @" + root.preview.tag) : ""
                   color: root.dim
                   font.family: root.ff
                   font.pixelSize: Style.font.bodySmall
@@ -570,8 +612,8 @@ Panel {
                   spacing: Style.space(6)
 
                   Button {
-                    text: "Cancel"
-                    foreground: root.fg
+                    text: strings.t("import.cancel")
+                    foreground: root.popupText
                     bordered: true
                     enabled: !importProc.running
                     onClicked: root.importResult = null
@@ -579,8 +621,8 @@ Panel {
 
                   Button {
                     id: applyButton
-                    text: "Import and start " + root.previewApps.length + (root.previewApps.length === 1 ? " app" : " apps")
-                    foreground: root.fg
+                    text: strings.tn("import.apply", root.previewApps.length).arg(root.num(root.previewApps.length))
+                    foreground: root.popupText
                     bordered: true
                     focusable: false
                     enabled: !importProc.running && root.preview !== null

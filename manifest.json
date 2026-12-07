@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.oxidekit.oxidepm",
   "name": "OxidePM",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "NayiemW",
   "license": "Apache-2.0",
   "description": "OxidePM process status in the bar, with a Procfile preview and confirmation before importing and starting apps.",

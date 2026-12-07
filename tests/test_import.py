@@ -221,6 +221,18 @@ class PreviewTests(Base):
         self.assertNotIn("\\u202e", text)
         self.assertNotIn("\\u2028", text)
 
+    def test_markup_shaped_command_and_error_are_returned_as_bounded_text(self):
+        markup = '<img src="https://example.invalid/px"> <b>run</b>'
+        self.install(toml=self.toml([markup]))
+        self.procfile()
+        out = self.preview()
+        self.assertEqual(out["state"], "ready")
+        self.assertEqual(out["apps"][0]["command"], markup)
+        self.install(import_code=2, import_err='<img src="https://example.invalid/err"> bad')
+        err_out = self.preview()
+        self.assertEqual(err_out["state"], "refused")
+        self.assertEqual(err_out["message"], '<img src="https://example.invalid/err"> bad')
+
     def test_long_commands_are_capped_at_200_characters(self):
         self.install(toml=self.toml(["x" * 500]))
         self.procfile()

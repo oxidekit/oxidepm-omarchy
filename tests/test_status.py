@@ -194,6 +194,29 @@ class StatusTests(Base):
         self.assertLessEqual(len(second["hold_reason"]), 160)
         self.assertNotIn("\n", second["hold_reason"])
 
+    def test_markup_shaped_fields_remain_bounded_plain_strings(self):
+        doc = {
+            "schema": 1,
+            "apps": [{
+                "name": '<img src="https://example.invalid/tracker"><b>web</b>',
+                "state": "errored",
+                "restarts": 2,
+                "hold_reason": '<a href="https://example.invalid">click</a>',
+                "wait_reason": "<script>alert(1)</script>",
+            }],
+        }
+        path = os.path.join(self.dir, "markup.json")
+        with open(path, "w") as f:
+            json.dump(doc, f)
+        fake_binary(self.bindir, status_out=path)
+        out = self.run_helper()
+        self.assertEqual(out["state"], "ok")
+        app = out["apps"][0]
+        self.assertEqual(app["name"], '<img src="https://example.invalid/tracker"><b>web</b>')
+        self.assertLessEqual(len(app["name"]), 64)
+        self.assertEqual(app["hold_reason"], '<a href="https://example.invalid">click</a>')
+        self.assertEqual(app["waiting_reason"], "<script>alert(1)</script>")
+
     def test_hold_with_empty_reason_still_counts(self):
         doc = {"schema": 1, "apps": [{"name": "a", "state": "stopped", "hold_reason": "\x1b\x07"}]}
         path = os.path.join(self.dir, "h.json")
