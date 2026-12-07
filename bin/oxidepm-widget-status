@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
 """Read-only status helper for the OxidePM Omarchy bar widget.
 
-Runs `oxidepm --version` and `oxidepm status --json` (nothing else) and prints one
+Runs `oxidepm --version` and `oxidepm status --json` (and optionally
+`oxidepm approvals list --json` when passed `--with-approvals`) and prints one
 normalized JSON line on stdout. It never starts the daemon and never changes anything:
 `status --json` is answered by a running daemon only and reports "not running" otherwise.
 
 Output:
   {"state": "missing|old|daemon_down|daemon_old|ok|error", "version": str|null,
-   "counts": {online, starting, backoff, errored, stopped, held},
-   "apps": [{name, state, restarts, cpu, memory_bytes, last_exit, hold_reason, waiting_reason}],
+   "counts": {online, starting, backoff, errored, stopped, held, pending_approvals},
+   "apps": [{id, name, state, pid, restarts, cpu, memory_bytes, process_count,
+             seconds_since_output, last_exit, hold_reason, hold_until,
+             waiting_reason, healthy, health_failures}],
+   "approvals": [{id, kind, subject, requester, purpose, expires_at, handler,
+                  show_line, approve_line}],
    "message": str}
 
 Counts: online = running; starting = starting, building, waiting; backoff = backoff;
 errored = errored and unhealthy (the bar shows these, with backoff, as "down");
 stopped = stopped, stopping; held = apps with an active hold
-(also counted in their state bucket).
+(also counted in their state bucket); pending_approvals = pending approval requests.
 """
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import unicodedata
@@ -26,10 +32,15 @@ import unicodedata
 MIN_VERSION = (0, 5, 0)
 VERSION_TIMEOUT = 3
 STATUS_TIMEOUT = 5
+APPROVALS_TIMEOUT = 3
 MAX_OUTPUT = 4 * 1024 * 1024
+MAX_APPROVALS_OUTPUT = 1024 * 1024
 MAX_APPS = 200
+MAX_APPROVALS = 20
 NAME_CAP = 64
 REASON_CAP = 160
+TIME_CAP = 40
+APPROVAL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SEARCH_DIRS = ("~/.local/bin", "~/.cargo/bin", "/usr/local/bin", "/usr/bin")
 BUCKETS = {
     "running": "online",
@@ -58,15 +69,19 @@ def clean(value, cap):
 
 
 def empty_counts():
-    return {"online": 0, "starting": 0, "backoff": 0, "errored": 0, "stopped": 0, "held": 0}
+    return {
+        "online": 0, "starting": 0, "backoff": 0, "errored": 0,
+        "stopped": 0, "held": 0, "pending_approvals": 0,
+    }
 
 
-def result(state, message="", version=None, counts=None, apps=None):
+def result(state, message="", version=None, counts=None, apps=None, approvals=None):
     return {
         "state": state,
         "version": version,
         "counts": counts if counts is not None else empty_counts(),
         "apps": apps if apps is not None else [],
+        "approvals": approvals if approvals is not None else [],
         "message": message,
     }
 
@@ -84,14 +99,14 @@ def find_binary():
     return None
 
 
-def run(cmd, timeout):
+def run(cmd, timeout, max_output=MAX_OUTPUT):
     proc = subprocess.run(
         cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         timeout=timeout, check=False,
     )
     return (
         proc.returncode,
-        proc.stdout[:MAX_OUTPUT].decode("utf-8", "replace"),
+        proc.stdout[:max_output].decode("utf-8", "replace"),
         proc.stderr[:65536].decode("utf-8", "replace"),
     )
 
@@ -107,6 +122,13 @@ def to_int(value, default=0):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
     return max(0, int(value))
+
+
+def to_opt_int(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    n = int(value)
+    return n if n >= 0 else None
 
 
 def to_float(value):
@@ -125,10 +147,56 @@ def exit_text(last_exit):
     return None
 
 
-def normalize(doc, version):
+def normalize_approvals(doc):
+    if not isinstance(doc, list):
+        return 0, []
+    total_pending = 0
+    items = []
+    for row in doc:
+        if not isinstance(row, dict):
+            continue
+        if row.get("state") != "pending":
+            continue
+        raw_id = row.get("id")
+        if not isinstance(raw_id, str) or not APPROVAL_ID_RE.fullmatch(raw_id):
+            continue
+        total_pending += 1
+        if len(items) >= MAX_APPROVALS:
+            continue
+        quoted = shlex.quote(raw_id)
+        items.append({
+            "id": raw_id,
+            "kind": clean(row.get("kind"), NAME_CAP) or "request",
+            "subject": clean(row.get("subject"), REASON_CAP) or "",
+            "requester": clean(row.get("requester"), NAME_CAP) or "",
+            "purpose": clean(row.get("purpose"), REASON_CAP) or "",
+            "expires_at": clean(row.get("expires_at"), TIME_CAP) or None,
+            "handler": clean(row.get("handler"), NAME_CAP) or None,
+            "show_line": "oxidepm approvals show " + quoted,
+            "approve_line": "oxidepm approvals approve " + quoted,
+        })
+    return total_pending, items
+
+
+def collect_approvals(binary):
+    try:
+        code, out, _ = run([binary, "approvals", "list", "--json"], APPROVALS_TIMEOUT, MAX_APPROVALS_OUTPUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0, []
+    if code != 0:
+        return 0, []
+    try:
+        doc = json.loads(out)
+    except ValueError:
+        return 0, []
+    return normalize_approvals(doc)
+
+
+def normalize(doc, version, pending_count=0, approvals=None):
     if not isinstance(doc, dict) or doc.get("schema") != 1 or not isinstance(doc.get("apps"), list):
         return result("error", "Unsupported status output. Update the OxidePM widget.", version)
     counts = empty_counts()
+    counts["pending_approvals"] = max(0, int(pending_count))
     apps = []
     for row in doc["apps"][:MAX_APPS]:
         if not isinstance(row, dict):
@@ -142,20 +210,29 @@ def normalize(doc, version):
         if held:
             counts["held"] += 1
         tree = row.get("tree") if isinstance(row.get("tree"), dict) else {}
+        health = row.get("health") if isinstance(row.get("health"), dict) else {}
+        healthy_raw = health.get("healthy")
         apps.append({
+            "id": to_opt_int(row.get("id")),
             "name": clean(row.get("name"), NAME_CAP) or "(unnamed)",
             "state": state,
+            "pid": to_opt_int(row.get("pid")),
             "restarts": to_int(row.get("restarts")),
             "cpu": to_float(tree.get("cpu_percent")),
             "memory_bytes": to_int(tree.get("memory_bytes")),
+            "process_count": to_int(tree.get("process_count")),
+            "seconds_since_output": to_opt_int(row.get("seconds_since_output")),
             "last_exit": exit_text(row.get("last_exit")),
             "hold_reason": (hold or "held") if held else None,
+            "hold_until": clean(row.get("hold_until"), TIME_CAP) or None,
             "waiting_reason": clean(row.get("wait_reason"), REASON_CAP) or None,
+            "healthy": healthy_raw if isinstance(healthy_raw, bool) else None,
+            "health_failures": to_int(health.get("failures")),
         })
-    return result("ok", "", version, counts, apps)
+    return result("ok", "", version, counts, apps, approvals or [])
 
 
-def collect():
+def collect(with_approvals=False):
     binary = find_binary()
     if binary is None:
         return result("missing", "oxidepm was not found")
@@ -185,12 +262,17 @@ def collect():
         doc = json.loads(out)
     except ValueError:
         return result("error", "oxidepm status returned invalid JSON", version)
-    return normalize(doc, version)
+    pending_count, approvals = (0, [])
+    if with_approvals and isinstance(doc, dict) and doc.get("schema") == 1 and isinstance(doc.get("apps"), list):
+        pending_count, approvals = collect_approvals(binary)
+    return normalize(doc, version, pending_count, approvals)
 
 
-def main():
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    with_approvals = "--with-approvals" in args
     try:
-        out = collect()
+        out = collect(with_approvals=with_approvals)
     except Exception as exc:  # last resort: the widget must always get one valid line
         out = result("error", clean("helper failed: " + type(exc).__name__, REASON_CAP))
     sys.stdout.write(json.dumps(out, separators=(",", ":"), ensure_ascii=True) + "\n")

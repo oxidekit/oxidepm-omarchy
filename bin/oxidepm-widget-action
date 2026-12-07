@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Per-app log tail and confirmed lifecycle control helper for the OxidePM Omarchy widget.
+
+  oxidepm-widget-action logs APP [--lines N]
+  oxidepm-widget-action restart APP
+  oxidepm-widget-action stop APP
+
+Runs only `oxidepm --version`, `oxidepm logs <APP> --lines <N> --json`,
+`oxidepm restart <APP>`, or `oxidepm stop <APP>`, never through a shell and never
+against selectors like `all` or `@tag`. Prints exactly one JSON line and exits 0.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unicodedata
+
+MIN_VERSION = (0, 5, 0)
+VERSION_TIMEOUT = 3
+LOGS_TIMEOUT = 10
+CONTROL_TIMEOUT = 20
+MAX_OUTPUT = 1024 * 1024
+DEFAULT_LINES = 30
+MAX_LINES = 100
+LINE_CAP = 300
+MESSAGE_CAP = 160
+NAME_CAP = 64
+APP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")
+ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+SEARCH_DIRS = ("~/.local/bin", "~/.cargo/bin", "/usr/local/bin", "/usr/bin")
+ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "XDG_RUNTIME_DIR", "OXIDEPM_HOME")
+
+
+class Refuse(Exception):
+    def __init__(self, state, message):
+        super().__init__(message)
+        self.state = state
+        self.message = message
+
+
+def strip_ansi(text):
+    return ANSI_RE.sub("", text)
+
+
+def clean(value, cap):
+    """Untrusted single-line text: strip ANSI, drop control/format/bidi chars, collapse whitespace."""
+    if value is None:
+        return ""
+    text = strip_ansi(str(value))
+    text = "".join(
+        " " if unicodedata.category(c) in ("Zl", "Zp") or c in "\t\r\n" else c
+        for c in text
+        if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Cn") or c in "\t\r\n"
+    )
+    text = " ".join(text.split())
+    return text[: cap - 1] + "…" if len(text) > cap else text
+
+
+def clean_log_line(value):
+    """Untrusted log line: strip ANSI and control/format/bidi chars while preserving indentation."""
+    text = strip_ansi(str(value if value is not None else ""))
+    text = "".join(
+        " " if c == "\t" else c
+        for c in text
+        if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or c == "\t"
+    ).rstrip()
+    return text[: LINE_CAP - 1] + "…" if len(text) > LINE_CAP else text
+
+
+def result(state, action="", app="", message="", lines=None):
+    return {
+        "state": state,
+        "action": action,
+        "app": app,
+        "message": message,
+        "lines": lines if lines is not None else [],
+    }
+
+
+def child_env():
+    return {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
+
+
+def find_binary():
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if d:
+            p = os.path.join(d, "oxidepm")
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
+    for d in SEARCH_DIRS:
+        p = os.path.join(os.path.expanduser(d), "oxidepm")
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def run(cmd, timeout):
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+            env=child_env(), timeout=timeout, check=False,
+        )
+        out.seek(0)
+        err.seek(0)
+        return (
+            proc.returncode,
+            out.read(MAX_OUTPUT).decode("utf-8", "replace"),
+            err.read(65536).decode("utf-8", "replace"),
+        )
+
+
+def first_line(text):
+    for line in text.splitlines():
+        cleaned = clean(line, MESSAGE_CAP)
+        if cleaned:
+            return cleaned
+    return ""
+
+
+def parse_version(text):
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def check_binary():
+    binary = find_binary()
+    if binary is None:
+        raise Refuse("refused", "oxidepm was not found")
+    try:
+        _, out, _ = run([binary, "--version"], VERSION_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Refuse("refused", "oxidepm --version failed")
+    parsed = parse_version(out)
+    if parsed is None:
+        raise Refuse("refused", "Could not read the oxidepm version")
+    if parsed < MIN_VERSION:
+        raise Refuse("refused", "Needs OxidePM 0.5 or newer")
+    return binary
+
+
+def validate_app(raw):
+    if not isinstance(raw, str):
+        raise Refuse("refused", "Invalid app name")
+    name = raw.strip()
+    if not name or len(name) > NAME_CAP:
+        raise Refuse("refused", "Invalid app name")
+    if name.lower() == "all" or name.startswith("@") or name.startswith("-"):
+        raise Refuse("refused", "Only a single named app is allowed")
+    if not APP_NAME_RE.fullmatch(name):
+        raise Refuse("refused", "Invalid app name")
+    return name
+
+
+def run_logs(binary, app, lines_count):
+    try:
+        code, out, err = run([binary, "logs", app, "--lines", str(lines_count), "--json"], LOGS_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Refuse("error", "Reading logs timed out")
+    except OSError:
+        raise Refuse("error", "Could not run oxidepm logs")
+    if code != 0:
+        raise Refuse("refused", first_line(err) or first_line(out) or "Could not read logs")
+    try:
+        doc = json.loads(out)
+    except ValueError:
+        raise Refuse("error", "oxidepm logs returned invalid JSON")
+    if not isinstance(doc, list):
+        raise Refuse("error", "oxidepm logs returned unexpected JSON")
+    cleaned = [clean_log_line(item) for item in doc[-lines_count:]]
+    return result("ok", "logs", app, "", cleaned)
+
+
+def run_control(binary, action, app):
+    try:
+        code, out, err = run([binary, action, app], CONTROL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Refuse("error", f"oxidepm {action} timed out")
+    except OSError:
+        raise Refuse("error", f"Could not run oxidepm {action}")
+    if code != 0:
+        msg = first_line(err) or first_line(out) or f"oxidepm {action} failed"
+        raise Refuse("refused", msg)
+    past = "Restarted" if action == "restart" else "Stopped"
+    return result("ok", action, app, f"{past} {app}")
+
+
+def handle(argv):
+    if len(argv) < 2:
+        return result("refused", message="Usage: oxidepm-widget-action logs|restart|stop APP [--lines N]")
+    action = argv[0]
+    if action not in ("logs", "restart", "stop"):
+        return result("refused", message="Unsupported action")
+    try:
+        app = validate_app(argv[1])
+        lines_count = DEFAULT_LINES
+        if action == "logs":
+            if len(argv) == 4 and argv[2] == "--lines":
+                try:
+                    lines_count = int(argv[3])
+                except ValueError:
+                    raise Refuse("refused", "Invalid --lines count")
+                if not (1 <= lines_count <= MAX_LINES):
+                    raise Refuse("refused", f"--lines must be between 1 and {MAX_LINES}")
+            elif len(argv) != 2:
+                raise Refuse("refused", "Usage: oxidepm-widget-action logs APP [--lines N]")
+        elif len(argv) != 2:
+            raise Refuse("refused", f"Usage: oxidepm-widget-action {action} APP")
+
+        binary = check_binary()
+        if action == "logs":
+            return run_logs(binary, app, lines_count)
+        return run_control(binary, action, app)
+    except Refuse as r:
+        return result(r.state, action, argv[1] if len(argv) > 1 and isinstance(argv[1], str) else "", r.message)
+
+
+def main(argv=None):
+    try:
+        out = handle(sys.argv[1:] if argv is None else argv)
+    except Exception as exc:
+        out = result("error", message=clean("helper failed: " + type(exc).__name__, MESSAGE_CAP))
+    sys.stdout.write(json.dumps(out, separators=(",", ":"), ensure_ascii=True) + "\n")
+
+
+if __name__ == "__main__":
+    main()

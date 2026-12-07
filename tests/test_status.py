@@ -15,8 +15,9 @@ FIX = os.path.join(ROOT, "tests", "fixtures")
 TMP_BASE = os.environ.get("TMPDIR") or tempfile.gettempdir()
 
 
-def fake_binary(bindir, version="oxidepm 0.5.0-rc.4", status_out=None, status_err="", status_code=0, sleep=0):
-    """A stand-in `oxidepm`: prints a version and a canned `status --json` result. Uses only builtins and cat."""
+def fake_binary(bindir, version="oxidepm 0.5.0-rc.4", status_out=None, status_err="", status_code=0, sleep=0,
+                approvals_out=None, approvals_code=0):
+    """A stand-in `oxidepm`: prints version, canned `status --json`, and optional `approvals list --json`."""
     path = os.path.join(bindir, "oxidepm")
     lines = ["#!/bin/sh"]
     lines.append('if [ "$1" = "--version" ]; then echo "%s"; exit 0; fi' % version)
@@ -28,6 +29,13 @@ def fake_binary(bindir, version="oxidepm 0.5.0-rc.4", status_out=None, status_er
     if status_err:
         lines.append("  echo '%s' >&2" % status_err)
     lines.append("  exit %d" % status_code)
+    lines.append("fi")
+    lines.append('if [ "$1" = "approvals" ] && [ "$2" = "list" ] && [ "$3" = "--json" ]; then')
+    if approvals_out:
+        lines.append('  /usr/bin/cat "%s"' % approvals_out)
+    else:
+        lines.append("  echo '[]'")
+    lines.append("  exit %d" % approvals_code)
     lines.append("fi")
     lines.append("echo unexpected call >&2; exit 64")
     with open(path, "w") as f:
@@ -47,9 +55,9 @@ class Base(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def run_helper(self, path=None):
+    def run_helper(self, path=None, args=()):
         env = {"PATH": self.bindir if path is None else path, "HOME": self.home}
-        proc = subprocess.run([sys.executable, HELPER], env=env, capture_output=True, text=True, timeout=30)
+        proc = subprocess.run([sys.executable, HELPER, *args], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(proc.stdout.endswith("\n"))
         self.assertEqual(proc.stdout.count("\n"), 1, "exactly one output line")
@@ -61,8 +69,11 @@ class Base(unittest.TestCase):
 
 class StatusTests(Base):
     def assert_shape(self, out):
-        self.assertEqual(set(out), {"state", "version", "counts", "apps", "message"})
-        self.assertEqual(set(out["counts"]), {"online", "starting", "backoff", "errored", "stopped", "held"})
+        self.assertEqual(set(out), {"state", "version", "counts", "apps", "approvals", "message"})
+        self.assertEqual(
+            set(out["counts"]),
+            {"online", "starting", "backoff", "errored", "stopped", "held", "pending_approvals"},
+        )
 
     def test_ok_mixed(self):
         fake_binary(self.bindir, status_out=self.fixture("ok_mixed.json"))
@@ -70,13 +81,19 @@ class StatusTests(Base):
         self.assert_shape(out)
         self.assertEqual(out["state"], "ok")
         self.assertEqual(out["version"], "0.5.0-rc.4")
-        self.assertEqual(out["counts"], {"online": 2, "starting": 1, "backoff": 0, "errored": 1, "stopped": 1, "held": 0})
+        self.assertEqual(out["counts"], {
+            "online": 2, "starting": 1, "backoff": 0, "errored": 1, "stopped": 1, "held": 0, "pending_approvals": 0,
+        })
         api = [a for a in out["apps"] if a["name"] == "api"][0]
         self.assertEqual(api["state"], "errored")
         self.assertEqual(api["restarts"], 5)
         self.assertEqual(api["last_exit"], "code 1")
         self.assertEqual(api["memory_bytes"], 52428800)
-        self.assertEqual(set(api), {"name", "state", "restarts", "cpu", "memory_bytes", "last_exit", "hold_reason", "waiting_reason"})
+        self.assertEqual(set(api), {
+            "id", "name", "state", "pid", "restarts", "cpu", "memory_bytes", "process_count",
+            "seconds_since_output", "last_exit", "hold_reason", "hold_until", "waiting_reason",
+            "healthy", "health_failures",
+        })
 
     def test_backoff(self):
         fake_binary(self.bindir, status_out=self.fixture("backoff.json"))
@@ -243,12 +260,51 @@ class StatusTests(Base):
         with open(path, "w") as f:
             f.write('#!/bin/sh\necho "$@" >> "%s"\n'
                     'if [ "$1" = "--version" ]; then echo "oxidepm 0.5.0"; exit 0; fi\n'
+                    'if [ "$1" = "approvals" ]; then echo "[]"; exit 0; fi\n'
                     'echo \'{"schema":1,"apps":[]}\'\n' % log)
         os.chmod(path, 0o755)
         self.assertEqual(self.run_helper()["state"], "ok")
         with open(log) as f:
-            calls = f.read().split("\n")
-        self.assertEqual([c for c in calls if c], ["--version", "status --json"])
+            calls = [c for c in f.read().split("\n") if c]
+        self.assertEqual(calls, ["--version", "status --json"])
+
+    def test_with_approvals_lists_only_pending_and_builds_terminal_commands(self):
+        approvals = [
+            {
+                "id": "apr_valid01",
+                "state": "pending",
+                "kind": "docs.publish",
+                "subject": '<img src="https://example.invalid/x"> runbook',
+                "requester": "ai:helper\x1b[31m",
+                "purpose": "Publish\nupdated\u202e runbook",
+                "expires_at": "2026-12-07T04:00:00Z",
+                "handler": "runs",
+            },
+            {"id": "apr_done02", "state": "approved", "kind": "docs.publish", "subject": "old"},
+            {"id": "bad id; rm -rf /", "state": "pending", "kind": "evil", "subject": "drop"},
+        ]
+        apr_path = os.path.join(self.dir, "approvals.json")
+        with open(apr_path, "w") as f:
+            json.dump(approvals, f)
+        fake_binary(self.bindir, status_out=self.fixture("empty.json"), approvals_out=apr_path)
+        out = self.run_helper(args=("--with-approvals",))
+        self.assertEqual(out["state"], "ok")
+        self.assertEqual(out["counts"]["pending_approvals"], 1)
+        self.assertEqual(len(out["approvals"]), 1)
+        item = out["approvals"][0]
+        self.assertEqual(item["id"], "apr_valid01")
+        self.assertEqual(item["show_line"], "oxidepm approvals show apr_valid01")
+        self.assertEqual(item["approve_line"], "oxidepm approvals approve apr_valid01")
+        self.assertNotIn("\x1b", item["requester"])
+        self.assertNotIn("\u202e", item["purpose"])
+        self.assertIn("<img", item["subject"])
+
+    def test_approvals_failure_degrades_gracefully(self):
+        fake_binary(self.bindir, status_out=self.fixture("empty.json"), approvals_code=1)
+        out = self.run_helper(args=("--with-approvals",))
+        self.assertEqual(out["state"], "ok")
+        self.assertEqual(out["counts"]["pending_approvals"], 0)
+        self.assertEqual(out["approvals"], [])
 
 
 class TimeoutTest(Base):
