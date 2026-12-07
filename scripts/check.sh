@@ -1,11 +1,18 @@
 #!/bin/sh
-# Runs the helper tests, the Omarchy plugin validator and, if available, qmllint on Panel.qml.
+# Runs helper/panel/prelist tests, demo kit tests, Omarchy plugin validation, qmllint, and prelist checks.
 set -eu
 cd "$(dirname "$0")/.."
 status=0
 
 echo "== helper tests"
-python3 -I -m unittest discover -s tests -v || status=1
+python3 -B -I -m unittest discover -s tests -v || status=1
+
+echo "== demo tests"
+if [ -x demo/test_demo.sh ]; then
+    ./demo/test_demo.sh || status=1
+else
+    echo "demo/test_demo.sh not found: skipped"
+fi
 
 echo "== omarchy-plugin-validate"
 if command -v omarchy-plugin-validate >/dev/null 2>&1; then
@@ -28,6 +35,13 @@ if [ -n "$QMLLINT" ]; then
     fi
 else
     echo "qmllint not found: skipped"
+fi
+
+echo "== prelist-check"
+if [ -x scripts/prelist-check.sh ]; then
+    ./scripts/prelist-check.sh || status=1
+else
+    echo "scripts/prelist-check.sh not found: skipped"
 fi
 
 [ "$status" -eq 0 ] && echo "CHECK OK" || echo "CHECK FAILED"
